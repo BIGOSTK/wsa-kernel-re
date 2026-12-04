@@ -30,8 +30,11 @@ for entry in "${files[@]}"; do
     target="$out_dir/$local_name"
     curl -fsSL --retry 3 "$base/$remote_path?format=TEXT" | base64 -d > "$target"
     size=$(wc -c < "$target")
-    if [ "$size" -lt 200 ]; then
-        echo "download too small ($size bytes): $remote_path" >&2
+    # small files are normal here (the staging Makefile is ~121 bytes); reject
+    # empty downloads and HTML error pages instead of using a size floor
+    first=$(head -c 1 "$target" || true)
+    if [ "$size" -lt 20 ] || [ "$first" = "<" ]; then
+        echo "bad download ($size bytes, first='$first'): $remote_path" >&2
         exit 1
     fi
     echo "$local_name <- $remote_path ($size bytes)"
