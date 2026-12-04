@@ -22,7 +22,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential bc bison flex libelf-dev libssl-dev libncurses-dev \
             cpio rsync python3 xz-utils zstd lz4 git ca-certificates curl cmake \
-            libdw-dev zlib1g-dev libbpf-dev dwarves
+            libdw-dev zlib1g-dev libbpf-dev dwarves ccache
           wget -q https://apt.llvm.org/llvm.sh -O /tmp/llvm.sh
           chmod +x /tmp/llvm.sh
           sudo /tmp/llvm.sh 21
@@ -84,21 +84,37 @@ jobs:
           done
           exit $fail
 
+      - name: Restore compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ env.KERNEL_BRANCH }}-${{ hashFiles('configs/wsa-running.config') }}-v1
+
       - name: Build bzImage
         working-directory: kernel/wsl-6.18
-        run: make LLVM=-21 -j"$(nproc)" bzImage
+        env:
+          CCACHE_DIR: /home/runner/.ccache
+          CCACHE_MAXSIZE: 5G
+        run: make LLVM=-21 CC="ccache clang-21" -j"$(nproc)" bzImage
 
-      - name: Prepare module build tree
+      - name: Build modules (produces Module.symvers)
         working-directory: kernel/wsl-6.18
-        run: make LLVM=-21 -j"$(nproc)" modules_prepare
+        env:
+          CCACHE_DIR: /home/runner/.ccache
+          CCACHE_MAXSIZE: 5G
+        run: |
+          make LLVM=-21 CC="ccache clang-21" -j"$(nproc)" modules
+          ls -l Module.symvers
 
       - name: Collect artifacts
         run: |
+          set -x
           mkdir -p out
           cp kernel/wsl-6.18/arch/x86/boot/bzImage out/kernel
           cp kernel/wsl-6.18/.config out/wsa-kernel.config
-          cp kernel/wsl-6.18/Module.symvers out/Module.symvers
-          cp kernel/wsl-6.18/System.map out/System.map
+          [ -f kernel/wsl-6.18/Module.symvers ] && cp kernel/wsl-6.18/Module.symvers out/ || echo "no Module.symvers"
+          [ -f kernel/wsl-6.18/System.map ] && cp kernel/wsl-6.18/System.map out/ || echo "no System.map"
+          [ -f kernel/wsl-6.18/vmlinux ] && xz -T0 -k -0 kernel/wsl-6.18/vmlinux && mv kernel/wsl-6.18/vmlinux.xz out/ || echo "no vmlinux"
           xz -T0 -k -f out/kernel
           head -c 64 out/kernel | xxd | head -2
           ls -l out
