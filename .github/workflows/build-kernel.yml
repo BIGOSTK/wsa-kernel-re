@@ -38,6 +38,7 @@ jobs:
             cmake -S pahole-src -B pahole-build -DCMAKE_BUILD_TYPE=Release
             cmake --build pahole-build -j"$(nproc)"
             sudo cmake --install pahole-build
+            sudo ldconfig
           fi
           pahole --version
 
