@@ -1,0 +1,109 @@
+name: build wsa kernel (reverse-engineering)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+env:
+  KERNEL_BRANCH: linux-msft-wsl-6.18.y
+  ACK_BRANCH: android15-6.6
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libelf-dev libssl-dev libncurses-dev \
+            cpio rsync python3 xz-utils zstd lz4 git ca-certificates curl cmake \
+            libdw-dev zlib1g-dev libbpf-dev dwarves
+          wget -q https://apt.llvm.org/llvm.sh -O /tmp/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 21
+          clang-21 --version | head -1
+          ld.lld-21 --version | head -1
+
+      - name: Build pahole (BTF needs >= 1.29)
+        run: |
+          ver=$(pahole --version | tr -d 'v')
+          echo "apt pahole: $ver"
+          if [ "$(printf '%s\n1.29\n' "$ver" | sort -V | head -1)" != "1.29" ]; then
+            git clone --depth 1 -b v1.30 https://github.com/acmel/dwarves.git pahole-src
+            cmake -S pahole-src -B pahole-build -DCMAKE_BUILD_TYPE=Release
+            cmake --build pahole-build -j"$(nproc)"
+            sudo cmake --install pahole-build
+          fi
+          pahole --version
+
+      - name: Clone Microsoft WSL kernel
+        run: |
+          git clone --depth 1 --branch "$KERNEL_BRANCH" \
+            https://github.com/microsoft/WSL2-Linux-Kernel kernel/wsl-6.18
+          git -C kernel/wsl-6.18 log --oneline -1
+
+      - name: Fetch Android common kernel sources
+        run: bash scripts/fetch_ack_files.sh kernel/ack-ports-6.6 "$ACK_BRANCH"
+
+      - name: Port ACK features into the kernel tree
+        run: |
+          git clone --depth 1 https://github.com/wesmar/wsa-next wsa-next-src
+          cp wsa-next-src/android/tools/kernel/port-ack.py .
+          cp wsa-next-src/android/tools/kernel/fix-ack-618.py .
+          python3 port-ack.py kernel
+          python3 fix-ack-618.py kernel
+
+      - name: Apply config (baseline + RE fragment)
+        working-directory: kernel/wsl-6.18
+        run: |
+          cp "$GITHUB_WORKSPACE/configs/wsa-running.config" .config
+          ./scripts/config --file .config \
+            -e DEBUG_INFO -e DEBUG_INFO_DWARF5 -e DEBUG_INFO_BTF -e DEBUG_INFO_BTF_MODULES \
+            -e UPROBES -e UPROBE_EVENTS -e KPROBES -e KPROBE_EVENTS -e KPROBE_EVENTS_ON_NOTRACE \
+            -e PROBE_EVENTS -e FTRACE_SYSCALLS -e FUNCTION_GRAPH_TRACER -e BPF_EVENTS \
+            -e KALLSYMS_ALL -e DEBUG_FS -e DEBUG_FS_ALLOW_ALL -e MODULES -e MODULE_UNLOAD \
+            -d DEBUG_INFO_NONE -d DEBUG_INFO_REDUCED -d DEBUG_INFO_SPLIT -d MODULE_SIG
+          make LLVM=-21 olddefconfig
+
+      - name: Verify critical symbols survived
+        working-directory: kernel/wsl-6.18
+        run: |
+          fail=0
+          for sym in CONFIG_ASHMEM CONFIG_UID_SYS_STATS CONFIG_NETFILTER_XT_MATCH_QUOTA2 \
+                     CONFIG_NETFILTER_XT_TARGET_IDLETIMER CONFIG_IP_NF_IPTABLES_LEGACY \
+                     CONFIG_CPUSETS_V1 CONFIG_MEMCG_V1 CONFIG_UPROBES CONFIG_UPROBE_EVENTS \
+                     CONFIG_DEBUG_INFO_BTF CONFIG_MODVERSIONS CONFIG_VSOCKETS CONFIG_HYPERV; do
+            line=$(grep -E "^${sym}=y$" .config || true)
+            if [ -z "$line" ]; then echo "MISSING $sym"; fail=1; else echo "ok  $sym"; fi
+          done
+          exit $fail
+
+      - name: Build bzImage
+        working-directory: kernel/wsl-6.18
+        run: make LLVM=-21 -j"$(nproc)" bzImage
+
+      - name: Prepare module build tree
+        working-directory: kernel/wsl-6.18
+        run: make LLVM=-21 -j"$(nproc)" modules_prepare
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p out
+          cp kernel/wsl-6.18/arch/x86/boot/bzImage out/kernel
+          cp kernel/wsl-6.18/.config out/wsa-kernel.config
+          cp kernel/wsl-6.18/Module.symvers out/Module.symvers
+          cp kernel/wsl-6.18/System.map out/System.map
+          xz -T0 -k -f out/kernel
+          head -c 64 out/kernel | xxd | head -2
+          ls -l out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wsa-kernel-re
+          path: out/
+          if-no-files-found: error
